@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Free Mode Report</title>
+    <style>
+      :root { color-scheme: light; }
+      body { font: 16px/1.4 sans-serif; max-width: 640px; margin: 0 auto; padding: 1rem; }
+      label { display: block; margin-top: .75rem; font-weight: 600; }
+      input, select, textarea, button { width: 100%; box-sizing: border-box; padding: .55rem; }
+      textarea { min-height: 100px; }
+      .muted { color: #555; font-size: .9rem; }
+      pre { white-space: pre-wrap; word-break: break-word; border: 1px solid #ccc; padding: .6rem; }
+    </style>
+  </head>
+  <body>
+    <h1>Barangay Incident Report (Free Mode)</h1>
+    <p class="muted">Text-only mode. No photos/maps. Ticket will be issued after submit.</p>
+
+    <form id="reportForm">
+      <label for="category">Category</label>
+      <input id="category" name="category" placeholder="FIRE, FLOOD, THEFT" required />
+
+      <label for="severity">Severity</label>
+      <select id="severity" name="severity" required>
+        <option value="low">Low</option>
+        <option value="medium" selected>Medium</option>
+        <option value="high">High</option>
+        <option value="critical">Critical</option>
+      </select>
+
+      <label for="description">Description</label>
+      <textarea id="description" name="description" required minlength="10"></textarea>
+
+      <label for="address_text">Landmark / Address</label>
+      <input id="address_text" name="address_text" required />
+
+      <label for="gps_lat">GPS Latitude (optional)</label>
+      <input id="gps_lat" name="gps_lat" inputmode="decimal" />
+
+      <label for="gps_lng">GPS Longitude (optional)</label>
+      <input id="gps_lng" name="gps_lng" inputmode="decimal" />
+
+      <label for="reporter_phone">Contact Number (optional)</label>
+      <input id="reporter_phone" name="reporter_phone" inputmode="tel" placeholder="09xxxxxxxxx" />
+
+      <label for="barangay_id">Barangay ID</label>
+      <input id="barangay_id" name="barangay_id" required />
+
+      <label for="device_fingerprint">Device Fingerprint (optional)</label>
+      <input id="device_fingerprint" name="device_fingerprint" />
+
+      <button type="submit">Submit Report</button>
+    </form>
+
+    <h2>Result</h2>
+    <pre id="result" aria-live="polite">Waiting for submission...</pre>
+
+    <p class="muted">
+      SMS fallback: <code>REPORT &lt;CATEGORY&gt; &lt;PUROK&gt; &lt;LANDMARK&gt; &lt;DETAILS&gt;</code>
+    </p>
+
+    <script>
+      const API_URL = "/api/free/report";
+      const form = document.getElementById("reportForm");
+      const result = document.getElementById("result");
+
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const payload = Object.fromEntries(new FormData(form).entries());
+        const toNumOrNull = (v) => (v === "" ? null : Number(v));
+        payload.gps_lat = toNumOrNull(payload.gps_lat);
+        payload.gps_lng = toNumOrNull(payload.gps_lng);
+        try {
+          const r = await fetch(API_URL, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          result.textContent = JSON.stringify(await r.json(), null, 2);
+        } catch (err) {
+          result.textContent = JSON.stringify({ error: String(err) }, null, 2);
+        }
+      });
+    </script>
+  </body>
+</html>
+

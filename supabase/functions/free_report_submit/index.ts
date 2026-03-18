@@ -1,0 +1,201 @@
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+
+const corsHeaders = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers":
+    "authorization, x-client-info, apikey, content-type, x-supabase-client-platform, x-supabase-client-platform-version, x-supabase-client-runtime, x-supabase-client-runtime-version",
+};
+
+const VALID_CATEGORIES = [
+  "flood","fire","medical","crime","infrastructure","environmental","utility","other",
+];
+const VALID_SEVERITIES = ["low", "medium", "high", "critical"];
+const PHONE_REGEX = /^(09|\+639)\d{9}$/;
+const DAILY_LIMIT = 5;
+const DEVICE_HOURLY_LIMIT = 10;
+
+function validatePhone(phone: string): boolean {
+  return PHONE_REGEX.test(phone.replace(/\s/g, ""));
+}
+
+function json(data: unknown, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
+}
+
+Deno.serve(async (req) => {
+  if (req.method === "OPTIONS") {
+    return new Response(null, { headers: corsHeaders });
+  }
+  if (req.method !== "POST") {
+    return json({ error: "Method not allowed" }, 405);
+  }
+
+  const supabase = createClient(
+    Deno.env.get("SUPABASE_URL")!,
+    Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
+  );
+
+  let body: Record<string, string>;
+  try {
+    body = await req.json();
+  } catch {
+    return json({ error: "Invalid JSON body" }, 400);
+  }
+
+  const {
+    category,
+    severity = "medium",
+    description,
+    zone_id,
+    address_text,
+    phone,
+    captcha_answer,
+    captcha_num1,
+    captcha_num2,
+    barangay_id,
+    gps_lat,
+    gps_lng,
+    device_hash,
+  } = body;
+
+  // --- CAPTCHA validation ---
+  const n1 = parseInt(captcha_num1, 10);
+  const n2 = parseInt(captcha_num2, 10);
+  const expected = n1 + n2;
+  if (isNaN(n1) || isNaN(n2) || parseInt(captcha_answer, 10) !== expected) {
+    return json({ error: "Incorrect CAPTCHA answer. Please try again." }, 422);
+  }
+
+  // --- Field validation ---
+  if (!category || !VALID_CATEGORIES.includes(category)) {
+    return json({ error: "Invalid or missing category." }, 422);
+  }
+  if (!VALID_SEVERITIES.includes(severity)) {
+    return json({ error: "Invalid severity." }, 422);
+  }
+  if (!description || description.trim().length < 10) {
+    return json({ error: "Description must be at least 10 characters." }, 422);
+  }
+  if (!address_text || address_text.trim().length < 5) {
+    return json({ error: "Address/landmark is required." }, 422);
+  }
+  if (!phone || !validatePhone(phone)) {
+    return json({ error: "Valid Philippine mobile number required (e.g. 09171234567)." }, 422);
+  }
+
+  const normalizedPhone = phone.replace(/\s/g, "");
+
+  // --- Ban check ---
+  const { data: ban } = await supabase
+    .from("bans")
+    .select("id, expires_at")
+    .eq("type", "phone")
+    .eq("value", normalizedPhone)
+    .maybeSingle();
+
+  if (ban) {
+    const expired = ban.expires_at && new Date(ban.expires_at) < new Date();
+    if (!expired) {
+      return json({ error: "This phone number has been blocked from submitting reports." }, 403);
+    }
+  }
+
+  // --- Device ban check ---
+  if (device_hash) {
+    const { data: deviceBan } = await supabase
+      .from("bans")
+      .select("id, expires_at")
+      .eq("type", "device")
+      .eq("value", device_hash)
+      .maybeSingle();
+
+    if (deviceBan) {
+      const expired = deviceBan.expires_at && new Date(deviceBan.expires_at) < new Date();
+      if (!expired) {
+        return json({ error: "This device has been blocked." }, 403);
+      }
+    }
+  }
+
+  // --- Rate limit: phone (5/day) ---
+  const today = new Date().toISOString().split("T")[0];
+
+  const { data: phoneLimit } = await supabase
+    .from("rate_limits")
+    .select("count")
+    .eq("key", `phone:${normalizedPhone}`)
+    .eq("action", "report")
+    .eq("window_date", today)
+    .maybeSingle();
+
+  if (phoneLimit && phoneLimit.count >= DAILY_LIMIT) {
+    return json({ error: "Daily report limit reached (5 per day). Try again tomorrow." }, 429);
+  }
+
+  // --- Rate limit: device (10/hour) ---
+  if (device_hash) {
+    const hourKey = `device:${device_hash}:${new Date().toISOString().substring(0, 13)}`;
+    const { data: deviceLimit } = await supabase
+      .from("rate_limits")
+      .select("count")
+      .eq("key", hourKey)
+      .eq("action", "report")
+      .eq("window_date", today)
+      .maybeSingle();
+
+    if (deviceLimit && deviceLimit.count >= DEVICE_HOURLY_LIMIT) {
+      return json({ error: "Too many requests from this device. Please wait." }, 429);
+    }
+
+    // Upsert device limit
+    await supabase.from("rate_limits").upsert(
+      { key: hourKey, action: "report", count: (deviceLimit?.count ?? 0) + 1, window_date: today },
+      { onConflict: "key,action,window_date" },
+    );
+  }
+
+  // --- Insert incident ---
+  const { data: incident, error: insertError } = await supabase
+    .from("incidents")
+    .insert({
+      ticket_number: "", // will be auto-generated by trigger
+      barangay_id: barangay_id || null,
+      zone_id: zone_id || null,
+      category,
+      severity,
+      status: "submitted",
+      source: "web_free",
+      reporter_phone: normalizedPhone,
+      address_text: address_text.trim(),
+      description: description.trim(),
+      gps_lat: gps_lat ? parseFloat(gps_lat) : null,
+      gps_lng: gps_lng ? parseFloat(gps_lng) : null,
+    })
+    .select("ticket_number, id")
+    .single();
+
+  if (insertError) {
+    console.error("Insert error:", insertError);
+    return json({ error: "Failed to submit report. Please try again." }, 500);
+  }
+
+  // --- Update phone rate limit ---
+  await supabase.from("rate_limits").upsert(
+    {
+      key: `phone:${normalizedPhone}`,
+      action: "report",
+      count: (phoneLimit?.count ?? 0) + 1,
+      window_date: today,
+    },
+    { onConflict: "key,action,window_date" },
+  );
+
+  return json({
+    success: true,
+    ticket_number: incident.ticket_number,
+    message: `Report submitted successfully. Your ticket number is ${incident.ticket_number}. Save it to check your report status.`,
+  });
+});

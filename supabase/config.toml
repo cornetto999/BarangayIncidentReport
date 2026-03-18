@@ -1,0 +1,16 @@
+project_id = "jaxjrrwqwzuzljvausea"
+
+[functions.free_report_submit]
+verify_jwt = false
+
+[functions.sms_inbound_webhook]
+verify_jwt = false
+
+[functions.sms_outbound_sender]
+verify_jwt = false
+
+[functions.notify_staff]
+verify_jwt = false
+
+[functions.online_report_submit]
+verify_jwt = false
